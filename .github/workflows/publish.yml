@@ -1,0 +1,17 @@
+name: Publish to crates.io
+
+# Run by hand from the Actions tab. Needs a repository secret named
+# CARGO_REGISTRY_TOKEN holding a crates.io API token (publish scopes).
+on:
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
