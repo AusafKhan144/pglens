@@ -6,7 +6,6 @@ rust-version = "1.88"
 description = "Fast PostgreSQL log analyzer: pgBadger-compatible reports from stderr, csvlog, jsonlog, syslog, RDS, Cloud SQL/AlloyDB and PgBouncer logs"
 license = "MIT"
 repository = "https://github.com/AusafKhan144/pglens"
-homepage = "https://github.com/AusafKhan144/pglens"
 readme = "README.md"
 keywords = ["postgresql", "postgres", "logs", "pgbadger", "performance"]
 categories = ["command-line-utilities", "database"]

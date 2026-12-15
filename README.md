@@ -1,5 +1,7 @@
 # pglens
 
+[![crates.io](https://img.shields.io/crates/v/pglens.svg)](https://crates.io/crates/pglens) [![CI](https://github.com/AusafKhan144/pglens/actions/workflows/ci.yml/badge.svg)](https://github.com/AusafKhan144/pglens/actions/workflows/ci.yml)
+
 A fast PostgreSQL log analyzer written in Rust. It reads the same logs as
 [pgBadger](https://github.com/darold/pgbadger), with the same `postgresql.conf`
 settings, and produces the same core numbers more than 100x faster. Output is a
@@ -109,15 +111,18 @@ Where pglens deliberately differs from pgBadger:
 ## Install
 
 ```
-cargo install --path .
+cargo install pglens
 ```
 
-This gives one binary with no Perl or other runtime. Or use Docker:
+Or download a prebuilt binary for Linux (x86_64, ARM), macOS (Intel, Apple
+Silicon) or Windows from the
+[releases page](https://github.com/AusafKhan144/pglens/releases), or use Docker:
 
 ```
-docker build -t pglens .
-docker run --rm -v /var/log/postgresql:/logs pglens /logs/postgresql.log -o /logs/report.html
+docker run --rm -v /var/log/postgresql:/logs ghcr.io/ausafkhan144/pglens /logs/postgresql.log -o /logs/report.html
 ```
+
+One binary, no Perl or other runtime.
 
 ## Usage
 
