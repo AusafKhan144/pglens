@@ -408,7 +408,7 @@ pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -699,7 +699,7 @@ fn column_chart(
         let x = ml + i as f64 * bw;
         let bh = if top > 0.0 { v / top * ph } else { 0.0 };
         let y = mt + ph - bh;
-        let r = ((bw - gap) / 2.0).min(4.0).max(0.0);
+        let r = ((bw - gap) / 2.0).clamp(0.0, 4.0);
         let _ = write!(
             svg,
             r#"<g class="hit"><rect x="{x:.2}" y="{mt}" width="{bw:.2}" height="{ph}" fill="transparent"/><path d="{}" fill="{color}"/><title>{}</title></g>"#,

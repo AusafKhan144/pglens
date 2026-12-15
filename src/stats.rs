@@ -337,7 +337,7 @@ impl Stats {
             }
         }
         self.slowest.extend(o.slowest);
-        self.slowest.sort_by(|a, b| b.us.cmp(&a.us));
+        self.slowest.sort_by_key(|b| std::cmp::Reverse(b.us));
         for (k, m) in o.minutes {
             self.minutes.entry(k).or_default().merge(&m);
         }
@@ -457,23 +457,19 @@ impl Analyzer {
                     sample: String::new(),
                 });
                 e.count += 1;
-                if let Some(q) = stmt {
-                    if e.sample.is_empty() && !q.is_empty() {
+                if let Some(q) = stmt
+                    && e.sample.is_empty() && !q.is_empty() {
                         e.sample = truncate(q, SAMPLE_MAX);
                     }
-                }
                 self.last_err = Some((xxh3_64(meta.pid), key));
             }
             10 => {
-                if let Some((pid, key)) = self.last_err.take() {
-                    if pid == xxh3_64(meta.pid) {
-                        if let Some(e) = st.errors.get_mut(&key) {
-                            if e.sample.is_empty() {
+                if let Some((pid, key)) = self.last_err.take()
+                    && pid == xxh3_64(meta.pid)
+                        && let Some(e) = st.errors.get_mut(&key)
+                            && e.sample.is_empty() {
                                 e.sample = truncate(msg, SAMPLE_MAX);
                             }
-                        }
-                    }
-                }
             }
             _ => {}
         }

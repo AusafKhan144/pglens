@@ -61,14 +61,13 @@ pub fn normalize_query(sql: &[u8], out: &mut Vec<u8>) -> u64 {
             }
             b'\'' => {
                 // E'..', B'..', X'..', N'..' prefixes fold into the literal.
-                if let Some(&p) = out.last() {
-                    if matches!(p, b'e' | b'b' | b'x' | b'n')
+                if let Some(&p) = out.last()
+                    && matches!(p, b'e' | b'b' | b'x' | b'n')
                         && (out.len() < 2 || !is_ident(out[out.len() - 2]))
                         && !space
                     {
                         out.pop();
                     }
-                }
                 i += 1;
                 while i < n {
                     if sql[i] == b'\\' && i + 1 < n {
@@ -137,7 +136,7 @@ pub fn normalize_query(sql: &[u8], out: &mut Vec<u8>) -> u64 {
                 }
             }
             b'0'..=b'9' | b'.' => {
-                let prev_ident = !space && out.last().map_or(false, |&p| is_ident(p));
+                let prev_ident = !space && out.last().is_some_and(|&p| is_ident(p));
                 let starts_num = c != b'.' || (i + 1 < n && sql[i + 1].is_ascii_digit());
                 if prev_ident || !starts_num {
                     emit!(c);
@@ -223,7 +222,7 @@ fn null_to_param(out: &mut Vec<u8>) {
             k -= 1;
         }
         if word && k > 0 && out[k - 1] == b'=' && (at == 0 || !is_ident(out[at - 1])) {
-            out.splice(at..end, [b'?']);
+            out.splice(at..end, *b"?");
             start = at + 1;
         } else {
             start = end;
@@ -325,11 +324,10 @@ pub fn normalize_error(msg: &[u8], out: &mut Vec<u8>) {
     if let Some(p) = memchr::memchr(b'\n', m) {
         m = &m[..p];
     }
-    if let Some(p) = memchr::memmem::rfind(m, b" at character ") {
-        if m[p + 14..].iter().all(|b| b.is_ascii_digit()) {
+    if let Some(p) = memchr::memmem::rfind(m, b" at character ")
+        && m[p + 14..].iter().all(|b| b.is_ascii_digit()) {
             m = &m[..p];
         }
-    }
     let mut i = 0;
     while i < m.len() {
         let c = m[i];
