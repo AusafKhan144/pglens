@@ -13,6 +13,7 @@ fn ms(us: u64) -> f64 {
 
 #[derive(Serialize)]
 pub struct Report {
+    pub title: String,
     pub tool: &'static str,
     pub version: &'static str,
     pub inputs: Vec<String>,
@@ -40,6 +41,55 @@ pub struct Report {
     pub checkpoints: CheckpointOut,
     pub autovacuum: Vec<NameCount>,
     pub autoanalyze: Vec<NameCount>,
+    pub temp_file_queries: Vec<TempRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pgbouncer: Option<PgbOut>,
+    /// Every normalized query (Parquet export); not repeated in JSON.
+    #[serde(skip)]
+    pub all_queries: Vec<QueryRow>,
+}
+
+#[derive(Serialize)]
+pub struct TempRow {
+    pub query: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub example: String,
+}
+
+#[derive(Serialize)]
+pub struct PgbStat {
+    pub minute: String,
+    pub xacts_per_s: f64,
+    pub queries_per_s: f64,
+    pub bytes_in_per_s: f64,
+    pub bytes_out_per_s: f64,
+    pub avg_xact_us: f64,
+    pub avg_query_us: f64,
+    pub avg_wait_us: f64,
+}
+
+#[derive(Serialize)]
+pub struct PgbErr {
+    pub severity: String,
+    pub message: String,
+    pub count: u64,
+}
+
+#[derive(Serialize)]
+pub struct PgbOut {
+    pub lines: u64,
+    pub logins: u64,
+    pub server_connections: u64,
+    pub client_session_s: u64,
+    pub logins_by_database: Vec<NameCount>,
+    pub logins_by_user: Vec<NameCount>,
+    pub logins_by_host: Vec<NameCount>,
+    pub server_connections_by_database: Vec<NameCount>,
+    pub close_reasons: Vec<NameCount>,
+    pub server_close_reasons: Vec<NameCount>,
+    pub errors: Vec<PgbErr>,
+    pub stats: Vec<PgbStat>,
 }
 
 #[derive(Serialize)]
@@ -285,7 +335,74 @@ pub fn build(st: &Stats, inputs: &[String], format: &str, top: usize) -> Report 
         .collect();
     slowest.sort_by(|a, b| b.ms.total_cmp(&a.ms));
 
+    let mut temp_q: Vec<TempRow> = st
+        .temp_queries
+        .values()
+        .map(|t| TempRow {
+            query: t.text.clone(),
+            files: t.count,
+            bytes: t.bytes,
+            example: t.sample.clone(),
+        })
+        .collect();
+    temp_q.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.query.cmp(&b.query)));
+    temp_q.truncate(top);
+    let all_queries = {
+        let mut g: Vec<&Group> = st.groups.values().collect();
+        g.sort_by(|a, b| b.us.cmp(&a.us).then(a.text.cmp(&b.text)));
+        g.into_iter().map(qrow).collect()
+    };
+    let p = &st.pgb;
+    let pgbouncer = (p.lines > 0).then(|| {
+        let mut mins: Vec<_> = p.samples.iter().collect();
+        mins.sort_by_key(|(k, _)| **k);
+        let mut errs: Vec<PgbErr> = p
+            .errors
+            .iter()
+            .map(|(k, (sev, n))| PgbErr {
+                severity: sev.clone(),
+                message: k.clone(),
+                count: *n,
+            })
+            .collect();
+        errs.sort_by(|a, b| b.count.cmp(&a.count).then(a.message.cmp(&b.message)));
+        PgbOut {
+            lines: p.lines,
+            logins: p.logins,
+            server_connections: p.server_conns,
+            client_session_s: p.session_s,
+            logins_by_database: name_counts(&p.logins_by_db),
+            logins_by_user: name_counts(&p.logins_by_user),
+            logins_by_host: name_counts(&p.logins_by_host),
+            server_connections_by_database: name_counts(&p.server_conns_by_db),
+            close_reasons: name_counts(&p.closes),
+            server_close_reasons: name_counts(&p.server_closes),
+            errors: errs,
+            stats: mins
+                .into_iter()
+                .filter(|(k, _)| **k != 0)
+                .map(|(k, m)| {
+                    let n = m.n.max(1) as f64;
+                    PgbStat {
+                        minute: minute_label(*k),
+                        xacts_per_s: m.xacts as f64 / n,
+                        queries_per_s: m.queries as f64 / n,
+                        bytes_in_per_s: m.bytes_in as f64 / n,
+                        bytes_out_per_s: m.bytes_out as f64 / n,
+                        avg_xact_us: m.xact_us as f64 / n,
+                        avg_query_us: m.query_us as f64 / n,
+                        avg_wait_us: m.wait_us as f64 / n,
+                    }
+                })
+                .collect(),
+        }
+    });
+
     Report {
+        title: String::new(),
+        temp_file_queries: temp_q,
+        pgbouncer,
+        all_queries,
         tool: "pglens",
         version: env!("CARGO_PKG_VERSION"),
         inputs: inputs.to_vec(),
@@ -492,6 +609,25 @@ pub fn text(r: &Report) -> String {
             human_ms(q.avg_ms),
             one_line(&q.query, 80)
         );
+    }
+    if let Some(p) = &r.pgbouncer {
+        let closes: u64 = p.close_reasons.iter().map(|c| c.count).sum();
+        let _ = writeln!(
+            t,
+            "\nPgBouncer        {:>14} logins   {} server connections   {} client closes",
+            thousands(p.logins),
+            thousands(p.server_connections),
+            thousands(closes)
+        );
+        for e in p.errors.iter().take(5) {
+            let _ = writeln!(
+                t,
+                "  {:>8}  {}:  {}",
+                thousands(e.count),
+                e.severity,
+                one_line(&e.message, 90)
+            );
+        }
     }
     if !r.errors.is_empty() {
         let _ = writeln!(t, "\nMost frequent errors");
@@ -840,18 +976,165 @@ fn tile(label: &str, value: &str, note: &str) -> String {
     )
 }
 
+fn pgbouncer_html(p: &PgbOut) -> String {
+    let mut b = String::from(r#"<section id="pgbouncer"><h2>PgBouncer</h2><div class="tiles">"#);
+    b.push_str(&tile(
+        "Client logins",
+        &thousands(p.logins),
+        &format!("{} log lines", thousands(p.lines)),
+    ));
+    b.push_str(&tile(
+        "Server connections",
+        &thousands(p.server_connections),
+        "opened to PostgreSQL",
+    ));
+    let errs: u64 = p.errors.iter().map(|e| e.count).sum();
+    b.push_str(&tile(
+        "Warnings and errors",
+        &thousands(errs),
+        "WARNING, ERROR, FATAL",
+    ));
+    let closes: u64 = p.close_reasons.iter().map(|c| c.count).sum();
+    b.push_str(&tile(
+        "Avg client session",
+        &format!("{:.1} s", p.client_session_s as f64 / closes.max(1) as f64),
+        &format!("{} closed sessions", thousands(closes)),
+    ));
+    b.push_str("</div>");
+    if !p.stats.is_empty() {
+        // At most ~120 bars: average consecutive stats lines.
+        let k = p.stats.len().div_ceil(120).max(1);
+        let mut labels = Vec::new();
+        let mut qps = Vec::new();
+        let mut tips = Vec::new();
+        let mut wait = Vec::new();
+        let mut wtips = Vec::new();
+        for c in p.stats.chunks(k) {
+            let n = c.len() as f64;
+            let q = c.iter().map(|x| x.queries_per_s).sum::<f64>() / n;
+            let w = c.iter().map(|x| x.avg_wait_us).sum::<f64>() / n;
+            let xq = c.iter().map(|x| x.avg_query_us).sum::<f64>() / n;
+            labels.push(c[0].minute[11..].to_string());
+            qps.push(q);
+            tips.push(format!(
+                "{}  ·  {q:.1} queries/s  ·  avg query {xq:.0} µs",
+                c[0].minute
+            ));
+            wait.push(w);
+            wtips.push(format!("{}  ·  avg wait {w:.0} µs", c[0].minute));
+        }
+        b.push_str(&column_chart(
+            "Queries per second",
+            "Average of PgBouncer's stats lines",
+            &labels,
+            &qps,
+            &tips,
+            "var(--series-1)",
+        ));
+        b.push_str(&column_chart(
+            "Average client wait (µs)",
+            "Time clients waited for a server connection",
+            &labels,
+            &wait,
+            &wtips,
+            "var(--series-1)",
+        ));
+    }
+    b.push_str(r#"<div class="two"><div><h3>Why client connections closed</h3>"#);
+    b.push_str(&simple_table(
+        &["Reason", "Count"],
+        p.close_reasons
+            .iter()
+            .take(20)
+            .map(|x| vec![esc(&x.name), thousands(x.count)])
+            .collect(),
+        1,
+    ));
+    b.push_str("<h3>Why server connections closed</h3>");
+    b.push_str(&simple_table(
+        &["Reason", "Count"],
+        p.server_close_reasons
+            .iter()
+            .take(20)
+            .map(|x| vec![esc(&x.name), thousands(x.count)])
+            .collect(),
+        1,
+    ));
+    b.push_str("<h3>Logins by database</h3>");
+    b.push_str(&simple_table(
+        &["Database", "Logins"],
+        p.logins_by_database
+            .iter()
+            .take(20)
+            .map(|x| vec![esc(&x.name), thousands(x.count)])
+            .collect(),
+        1,
+    ));
+    b.push_str("</div><div><h3>Logins by user</h3>");
+    b.push_str(&simple_table(
+        &["User", "Logins"],
+        p.logins_by_user
+            .iter()
+            .take(20)
+            .map(|x| vec![esc(&x.name), thousands(x.count)])
+            .collect(),
+        1,
+    ));
+    b.push_str("<h3>Logins by host</h3>");
+    b.push_str(&simple_table(
+        &["Host", "Logins"],
+        p.logins_by_host
+            .iter()
+            .take(20)
+            .map(|x| vec![esc(&x.name), thousands(x.count)])
+            .collect(),
+        1,
+    ));
+    b.push_str("</div></div><h3>Warnings and errors</h3>");
+    b.push_str(&simple_table(
+        &["Count", "Level", "Message"],
+        p.errors
+            .iter()
+            .take(50)
+            .map(|e| {
+                vec![
+                    thousands(e.count),
+                    esc(&e.severity),
+                    format!("<code>{}</code>", esc(&e.message)),
+                ]
+            })
+            .collect(),
+        9,
+    ));
+    b.push_str("</section>");
+    b
+}
+
 pub fn html(r: &Report, elapsed_s: f64) -> String {
     let o = &r.overview;
     let mut b = String::new();
     let _ = write!(
         b,
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>pglens report · {}</title><style>{CSS}</style></head><body><div class="viz-root"><header><div><h1>PostgreSQL log report</h1><p class="sub">{} → {} · {} lines · {} · parsed in {:.2} s by pglens {}</p></div></header>"#,
-        esc(&o.first_timestamp),
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>pglens · {}</title><style>{CSS}</style></head><body><div class="viz-root"><header><div><h1>{}</h1><p class="sub">{} → {} · {} lines · {} · {}pglens {}</p></div></header>"#,
+        esc(if r.title.is_empty() {
+            &o.first_timestamp
+        } else {
+            &r.title
+        }),
+        esc(if r.title.is_empty() {
+            "PostgreSQL log report"
+        } else {
+            &r.title
+        }),
         esc(&o.first_timestamp),
         esc(&o.last_timestamp),
         thousands(o.lines),
         human_bytes(o.bytes),
-        elapsed_s,
+        if elapsed_s > 0.0 {
+            format!("parsed in {elapsed_s:.2} s by ")
+        } else {
+            "by ".into()
+        },
         r.version
     );
     b.push_str(r#"<nav>"#);
@@ -864,7 +1147,11 @@ pub fn html(r: &Report, elapsed_s: f64) -> String {
         ("locks", "Locks & temp files"),
         ("maintenance", "Checkpoints & vacuum"),
         ("sessions", "Connections"),
+        ("pgbouncer", "PgBouncer"),
     ] {
+        if id == "pgbouncer" && r.pgbouncer.is_none() {
+            continue;
+        }
         let _ = write!(b, r##"<a href="#{id}">{name}</a>"##);
     }
     b.push_str("</nav><main>");
@@ -1116,7 +1403,30 @@ pub fn html(r: &Report, elapsed_s: f64) -> String {
         ],
         1,
     ));
-    b.push_str("</div></div></section>");
+    b.push_str("</div></div>");
+    if !r.temp_file_queries.is_empty() {
+        b.push_str(r#"<h3>Queries writing the most temporary files</h3><p class="note">From the STATEMENT logged with each temp file.</p>"#);
+        b.push_str(&simple_table(
+            &["Query", "Files", "Total size", "Avg size"],
+            r.temp_file_queries
+                .iter()
+                .map(|t| {
+                    vec![
+                        format!(
+                            "<details><summary><code>{}</code></summary><pre>{}</pre></details>",
+                            esc(&one_line(&t.query, 140)),
+                            esc(&t.example)
+                        ),
+                        thousands(t.files),
+                        human_bytes(t.bytes),
+                        human_bytes(t.bytes / t.files.max(1)),
+                    ]
+                })
+                .collect(),
+            1,
+        ));
+    }
+    b.push_str("</section>");
 
     // Maintenance
     let c = &r.checkpoints;
@@ -1202,6 +1512,10 @@ pub fn html(r: &Report, elapsed_s: f64) -> String {
     ));
     b.push_str("</div></div></section>");
 
+    if let Some(p) = &r.pgbouncer {
+        b.push_str(&pgbouncer_html(p));
+    }
+
     let _ = write!(
         b,
         r#"</main><footer>Generated by pglens {} from {}.</footer></div></body></html>"#,
@@ -1211,14 +1525,14 @@ pub fn html(r: &Report, elapsed_s: f64) -> String {
     b
 }
 
-const CSS: &str = r#"
+pub const CSS: &str = r#"
 .viz-root{color-scheme:light;--surface:#ffffff;--page:#f9f9f9;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;--ring:rgba(11,11,11,0.10);--series-1:#257de0;--critical:#dc3c3d;--track:#f0f0f0}
 @media (prefers-color-scheme:dark){.viz-root{color-scheme:dark;--surface:#191919;--page:#0b0b0b;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--ring:rgba(255,255,255,0.10);--series-1:#338ced;--critical:#dc3c3d;--track:#262626}}
 *{box-sizing:border-box}html,body{margin:0}
 .viz-root{background:var(--page);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;min-height:100vh}
 header{padding:28px 32px 12px;max-width:1200px;margin:0 auto}h1{font-size:22px;margin:0}.sub{color:var(--ink2);margin:4px 0 0}
 nav{position:sticky;top:0;z-index:2;background:var(--page);border-bottom:1px solid var(--grid);padding:8px 32px;display:flex;gap:18px;flex-wrap:wrap;max-width:1200px;margin:0 auto}
-nav a{color:var(--ink2);text-decoration:none;font-size:13px}nav a:hover{color:var(--ink)}
+a{color:var(--series-1);text-decoration:none}a:hover{text-decoration:underline}h2 a{color:var(--ink)}nav a{color:var(--ink2);text-decoration:none;font-size:13px}nav a:hover{color:var(--ink)}
 main{max-width:1200px;margin:0 auto;padding:8px 32px 40px}section{margin-top:28px}
 h2{font-size:17px;margin:0 0 12px}h3{font-size:14px;margin:20px 0 8px}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}

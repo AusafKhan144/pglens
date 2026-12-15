@@ -63,11 +63,11 @@ pub fn normalize_query(sql: &[u8], out: &mut Vec<u8>) -> u64 {
                 // E'..', B'..', X'..', N'..' prefixes fold into the literal.
                 if let Some(&p) = out.last()
                     && matches!(p, b'e' | b'b' | b'x' | b'n')
-                        && (out.len() < 2 || !is_ident(out[out.len() - 2]))
-                        && !space
-                    {
-                        out.pop();
-                    }
+                    && (out.len() < 2 || !is_ident(out[out.len() - 2]))
+                    && !space
+                {
+                    out.pop();
+                }
                 i += 1;
                 while i < n {
                     if sql[i] == b'\\' && i + 1 < n {
@@ -230,7 +230,9 @@ fn null_to_param(out: &mut Vec<u8>) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, PartialOrd, Ord,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Select,
@@ -325,9 +327,10 @@ pub fn normalize_error(msg: &[u8], out: &mut Vec<u8>) {
         m = &m[..p];
     }
     if let Some(p) = memchr::memmem::rfind(m, b" at character ")
-        && m[p + 14..].iter().all(|b| b.is_ascii_digit()) {
-            m = &m[..p];
-        }
+        && m[p + 14..].iter().all(|b| b.is_ascii_digit())
+    {
+        m = &m[..p];
+    }
     let mut i = 0;
     while i < m.len() {
         let c = m[i];

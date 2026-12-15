@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --release -- -D warnings
+      - run: cargo test --release
+
+  fixtures:
+    # Compare with pgBadger on its own test fixtures.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libjson-xs-perl
+      - run: git clone --depth 1 https://github.com/darold/pgbadger.git /tmp/pgbadger
+      - run: cargo build --release
+      - run: PGBADGER=/tmp/pgbadger bench/fixtures.sh | tee fixtures.txt
+      - run: "! grep -v cloudsql_lines fixtures.txt | grep -q '^DIFF'"

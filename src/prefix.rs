@@ -26,6 +26,8 @@ pub struct Meta<'a> {
     pub db: &'a [u8],
     pub app: &'a [u8],
     pub client: &'a [u8],
+    /// Server query_id (`%Q`, csvlog/jsonlog query_id), when logged.
+    pub qid: &'a [u8],
 }
 
 impl Prefix {
@@ -68,6 +70,17 @@ impl Prefix {
             return self.try_parse(line, true);
         }
         None
+    }
+
+    /// Does this prefix parse most timestamped lines of `head`?
+    pub fn parse_any(&self, head: &[u8]) -> bool {
+        let lines: Vec<&[u8]> = head
+            .split(|&b| b == b'\n')
+            .filter(|l| ts_len(l, false).is_some())
+            .take(200)
+            .collect();
+        !lines.is_empty()
+            && lines.iter().filter(|l| self.parse(l).is_some()).count() * 5 >= lines.len() * 4
     }
 
     fn try_parse<'a>(&self, line: &'a [u8], stop_at_q: bool) -> Option<(Meta<'a>, usize)> {
@@ -120,6 +133,7 @@ impl Prefix {
                         b'u' => m.user = v,
                         b'd' => m.db = v,
                         b'a' => m.app = v,
+                        b'Q' => m.qid = v,
                         b'h' => m.client = v,
                         b'r' => {
                             m.client = match v.iter().position(|&b| b == b'(') {
@@ -142,7 +156,7 @@ impl Prefix {
 }
 
 /// Length of `YYYY-MM-DD HH:MM:SS[.mmm] TZ`.
-fn ts_len(s: &[u8], millis: bool) -> Option<usize> {
+pub fn ts_len(s: &[u8], millis: bool) -> Option<usize> {
     let base = if millis { 23 } else { 19 };
     if s.len() < base {
         return None;

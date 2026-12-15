@@ -75,7 +75,8 @@ for lt, v in sorted(li.items()):
 # Errors: pgBadger files lock-wait LOG lines and some server messages as errors.
 ei = pgb["error_info"]["postgres"]
 # LOG-level messages pgBadger re-labels as errors.
-RELABELED = ("still waiting", "database system was", "database system is", "could not receive data")
+RELABELED = ("still waiting", "database system was", "database system is", "could not receive data",
+             "incomplete startup packet", "unexpected EOF on client connection")
 real = {k: v["count"] for k, v in ei.items() if not any(r in k for r in RELABELED) and re.match(r"(ERROR|FATAL|PANIC):", k)}
 pseudo = {k: v["count"] for k, v in ei.items() if k not in real}
 check("errors (ERROR/FATAL/PANIC lines)", sum(real.values()), ov["errors"])

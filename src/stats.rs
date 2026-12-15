@@ -53,7 +53,7 @@ pub fn is_primary(sev: &[u8]) -> bool {
     !matches!(sev_index(sev), 7..=12)
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Copy, Debug)]
 pub struct CountDur {
     pub count: u64,
     pub us: u64,
@@ -71,7 +71,7 @@ impl CountDur {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct Group {
     pub text: String,
     pub kind: Kind,
@@ -82,7 +82,7 @@ pub struct Group {
     pub sample: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct Slow {
     pub us: u64,
     pub ts: String,
@@ -91,7 +91,7 @@ pub struct Slow {
     pub query: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
 pub struct ErrGroup {
     pub severity: String,
     pub text: String,
@@ -100,7 +100,7 @@ pub struct ErrGroup {
     pub sample: String,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default)]
 pub struct Minute {
     pub queries: u64,
     pub us: u64,
@@ -125,7 +125,7 @@ impl Minute {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
 pub struct Checkpoints {
     pub count: u64,
     pub buffers: u64,
@@ -138,7 +138,44 @@ pub struct Checkpoints {
     pub reasons: AHashMap<String, u64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
+pub struct TempQuery {
+    pub text: String,
+    pub sample: String,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+/// One PgBouncer `stats:` line, summed per minute (rates are averaged at report time).
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default)]
+pub struct PgbSample {
+    pub n: u64,
+    pub xacts: u64,
+    pub queries: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub xact_us: u64,
+    pub query_us: u64,
+    pub wait_us: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
+pub struct Pgb {
+    pub lines: u64,
+    pub logins: u64,
+    pub logins_by_db: AHashMap<String, u64>,
+    pub logins_by_user: AHashMap<String, u64>,
+    pub logins_by_host: AHashMap<String, u64>,
+    pub server_conns: u64,
+    pub server_conns_by_db: AHashMap<String, u64>,
+    pub closes: AHashMap<String, u64>,
+    pub server_closes: AHashMap<String, u64>,
+    pub session_s: u64,
+    pub samples: AHashMap<u64, PgbSample>,
+    pub errors: AHashMap<String, (String, u64)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
 pub struct Stats {
     pub lines: u64,
     pub bytes: u64,
@@ -174,6 +211,8 @@ pub struct Stats {
     pub checkpoints: Checkpoints,
     pub autovacuum: AHashMap<String, u64>,
     pub autoanalyze: AHashMap<String, u64>,
+    pub temp_queries: AHashMap<u64, TempQuery>,
+    pub pgb: Pgb,
 }
 
 fn s(b: &[u8]) -> &str {
@@ -401,34 +440,211 @@ impl Stats {
         c.wal_added += oc.wal_added;
         c.wal_removed += oc.wal_removed;
         c.wal_recycled += oc.wal_recycled;
+        for (k, t) in o.temp_queries {
+            match self.temp_queries.get_mut(&k) {
+                Some(m) => {
+                    m.count += t.count;
+                    m.bytes += t.bytes;
+                }
+                None => {
+                    self.temp_queries.insert(k, t);
+                }
+            }
+        }
+        let (p, op) = (&mut self.pgb, o.pgb);
+        p.lines += op.lines;
+        p.logins += op.logins;
+        p.server_conns += op.server_conns;
+        p.session_s += op.session_s;
+        for (dst, src) in [
+            (&mut p.logins_by_db, op.logins_by_db),
+            (&mut p.logins_by_user, op.logins_by_user),
+            (&mut p.logins_by_host, op.logins_by_host),
+            (&mut p.server_conns_by_db, op.server_conns_by_db),
+            (&mut p.closes, op.closes),
+            (&mut p.server_closes, op.server_closes),
+        ] {
+            for (k, v) in src {
+                *dst.entry(k).or_default() += v;
+            }
+        }
+        for (k, v) in op.samples {
+            let m = p.samples.entry(k).or_default();
+            m.n += v.n;
+            m.xacts += v.xacts;
+            m.queries += v.queries;
+            m.bytes_in += v.bytes_in;
+            m.bytes_out += v.bytes_out;
+            m.xact_us += v.xact_us;
+            m.query_us += v.query_us;
+            m.wait_us += v.wait_us;
+        }
+        for (k, (sev, n)) in op.errors {
+            p.errors.entry(k).or_insert((sev, 0)).1 += n;
+        }
     }
+
+    /// Keep only the top-N slowest queries (after merges).
+    pub fn trim(&mut self, top: usize) {
+        self.slowest.sort_by_key(|b| std::cmp::Reverse(b.us));
+        self.slowest.truncate(top);
+    }
+}
+
+/// Include/exclude filters and time window (pgBadger's -d/-u/-N, --exclude-*, -b/-e).
+#[derive(Debug, Clone, Default)]
+pub struct Filters {
+    pub dbs: Vec<String>,
+    pub users: Vec<String>,
+    pub apps: Vec<String>,
+    pub exclude_dbs: Vec<String>,
+    pub exclude_users: Vec<String>,
+    pub exclude_apps: Vec<String>,
+    pub begin: String,
+    pub end: String,
+}
+
+impl Filters {
+    pub fn active(&self) -> bool {
+        !(self.dbs.is_empty()
+            && self.users.is_empty()
+            && self.apps.is_empty()
+            && self.exclude_dbs.is_empty()
+            && self.exclude_users.is_empty()
+            && self.exclude_apps.is_empty()
+            && self.begin.is_empty()
+            && self.end.is_empty())
+    }
+
+    /// Should this record be skipped? Background records (no db/user) are kept
+    /// by include filters, as pgBadger does.
+    fn skip(&self, m: &Meta) -> bool {
+        let has = |list: &Vec<String>, v: &[u8]| list.iter().any(|x| x.as_bytes() == v);
+        if !self.begin.is_empty() && !m.ts.is_empty() && m.ts < self.begin.as_bytes() {
+            return true;
+        }
+        if !self.end.is_empty()
+            && !m.ts.is_empty()
+            && &m.ts[..m.ts.len().min(self.end.len())] > self.end.as_bytes()
+        {
+            return true;
+        }
+        (!self.dbs.is_empty() && !m.db.is_empty() && !has(&self.dbs, m.db))
+            || (!self.users.is_empty() && !m.user.is_empty() && !has(&self.users, m.user))
+            || (!self.apps.is_empty() && !m.app.is_empty() && !has(&self.apps, m.app))
+            || has(&self.exclude_dbs, m.db)
+            || has(&self.exclude_users, m.user)
+            || has(&self.exclude_apps, m.app)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AnalyzerOpts {
+    pub top: usize,
+    /// Group queries by the server's query_id when the log carries one.
+    pub group_by_qid: bool,
+    /// Keep one `Stats` per calendar day (incremental mode).
+    pub split_days: bool,
+    pub filters: Filters,
 }
 
 pub struct Analyzer {
     pub stats: Stats,
-    top: usize,
+    opts: AnalyzerOpts,
+    filter: bool,
     buf: Vec<u8>,
     ebuf: Vec<u8>,
     slow_min: u64,
     /// pid hash and error key of the last ERROR, to attach its STATEMENT.
     last_err: Option<(u64, u64)>,
+    /// pid hash and size of the last temp file, to attach its STATEMENT.
+    last_temp: Option<(u64, u64)>,
+    /// Last statement per pid, for log_duration lines that carry no text.
+    last_stmt: AHashMap<u64, (u64, Kind)>,
+    cur_day: u32,
+    days: AHashMap<u32, (Stats, u64)>,
+}
+
+/// "YYYY-MM-DD..." -> YYYYMMDD
+pub fn day_key(ts: &[u8]) -> Option<u32> {
+    minute_key(ts).map(|m| (m / 10000) as u32)
 }
 
 impl Analyzer {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(top: usize) -> Self {
+        Self::with(AnalyzerOpts {
+            top,
+            ..Default::default()
+        })
+    }
+
+    pub fn with(opts: AnalyzerOpts) -> Self {
         Analyzer {
             stats: Stats::default(),
-            top,
+            filter: opts.filters.active(),
+            opts,
             buf: Vec::with_capacity(4096),
             ebuf: Vec::new(),
             slow_min: 0,
             last_err: None,
+            last_temp: None,
+            last_stmt: AHashMap::new(),
+            cur_day: 0,
+            days: AHashMap::new(),
         }
+    }
+
+    /// Finish and return stats per day (key 0 when not splitting by day).
+    pub fn finish(mut self) -> AHashMap<u32, Stats> {
+        let mut out: AHashMap<u32, Stats> = self.days.drain().map(|(k, (s, _))| (k, s)).collect();
+        let cur = std::mem::take(&mut self.stats);
+        match out.get_mut(&self.cur_day) {
+            Some(s) => s.merge(cur),
+            None => {
+                out.insert(self.cur_day, cur);
+            }
+        }
+        out
+    }
+
+    /// Switch the active `Stats` to the record's day.
+    fn route_day(&mut self, ts: &[u8]) {
+        let Some(day) = day_key(ts) else { return };
+        if day == self.cur_day {
+            return;
+        }
+        let old = std::mem::take(&mut self.stats);
+        let old_min = self.slow_min;
+        if old.lines > 0 || old.queries.count > 0 || !old.first_ts.is_empty() || self.cur_day != 0 {
+            match self.days.get_mut(&self.cur_day) {
+                Some(e) => e.0.merge(old),
+                None => {
+                    self.days.insert(self.cur_day, (old, old_min));
+                }
+            }
+        }
+        let (st, m) = self.days.remove(&day).unwrap_or_default();
+        self.stats = st;
+        self.slow_min = m;
+        self.cur_day = day;
+    }
+
+    /// Count physical input (lines and bytes) against the active day.
+    pub fn add_input(&mut self, lines: u64, bytes: u64) {
+        self.stats.lines += lines;
+        self.stats.bytes += bytes;
     }
 
     /// Feed one log record. `stmt` carries the statement for formats that
     /// keep it in the same record (csvlog, jsonlog).
     pub fn record(&mut self, meta: &Meta, sev: &[u8], msg: &[u8], stmt: Option<&[u8]>) {
+        if self.filter && self.opts.filters.skip(meta) {
+            return;
+        }
+        if self.opts.split_days {
+            self.route_day(meta.ts);
+        }
         let st = &mut self.stats;
         let si = sev_index(sev);
         st.severities[si] += 1;
@@ -443,7 +659,16 @@ impl Analyzer {
         }
         let minute = minute_key(ts).unwrap_or(0);
         match si {
-            0 => self.log_line(meta, msg, minute),
+            0 => {
+                self.log_line(meta, msg, minute);
+                // csvlog/jsonlog carry the temp file's statement in the same record.
+                if let (Some((_, size)), Some(q)) = (self.last_temp, stmt)
+                    && msg.starts_with(b"temporary file: ")
+                {
+                    self.last_temp = None;
+                    self.temp_statement(q, size);
+                }
+            }
             1..=3 => {
                 st.errors_total += 1;
                 st.minutes.entry(minute).or_default().errors += 1;
@@ -458,18 +683,27 @@ impl Analyzer {
                 });
                 e.count += 1;
                 if let Some(q) = stmt
-                    && e.sample.is_empty() && !q.is_empty() {
-                        e.sample = truncate(q, SAMPLE_MAX);
-                    }
+                    && e.sample.is_empty()
+                    && !q.is_empty()
+                {
+                    e.sample = truncate(q, SAMPLE_MAX);
+                }
                 self.last_err = Some((xxh3_64(meta.pid), key));
             }
             10 => {
-                if let Some((pid, key)) = self.last_err.take()
-                    && pid == xxh3_64(meta.pid)
-                        && let Some(e) = st.errors.get_mut(&key)
-                            && e.sample.is_empty() {
-                                e.sample = truncate(msg, SAMPLE_MAX);
-                            }
+                let pid = xxh3_64(meta.pid);
+                if let Some((p, key)) = self.last_err.take()
+                    && p == pid
+                    && let Some(e) = st.errors.get_mut(&key)
+                    && e.sample.is_empty()
+                {
+                    e.sample = truncate(msg, SAMPLE_MAX);
+                }
+                if let Some((p, size)) = self.last_temp.take()
+                    && p == pid
+                {
+                    self.temp_statement(msg, size);
+                }
             }
             _ => {}
         }
@@ -485,7 +719,10 @@ impl Analyzer {
             let Some(rest) = rest.strip_prefix(b" ms  ") else {
                 return;
             };
-            if let Some(q) = rest.strip_prefix(b"statement: ") {
+            if rest.is_empty() || rest == b"\n" {
+                // log_duration alone: add it to this session's last statement.
+                self.attach_duration(meta, us, minute);
+            } else if let Some(q) = rest.strip_prefix(b"statement: ") {
                 self.query(meta, us, q, minute);
             } else if let Some(r) = rest.strip_prefix(b"execute ") {
                 if let Some(p) = memmem::find(r, b": ") {
@@ -499,15 +736,21 @@ impl Analyzer {
             }
             return;
         }
+        if let Some(q) = msg.strip_prefix(b"statement: ") {
+            // log_statement without a duration: count it, time unknown (pgBadger does the same).
+            self.query(meta, 0, q, minute);
+            return;
+        }
         if msg.starts_with(b"connection received:") {
-            st.connections += 1;
-            st.minutes.entry(minute).or_default().connections += 1;
             if let Some(p) = memmem::find(msg, b"host=") {
                 let h = &msg[p + 5..];
                 let e = h.iter().position(|&b| b == b' ').unwrap_or(h.len());
                 bump(&mut st.conn_by_host, &h[..e], 1);
             }
         } else if msg.starts_with(b"connection authorized:") {
+            // Counted here, like pgBadger: failed handshakes never get this far.
+            st.connections += 1;
+            st.minutes.entry(minute).or_default().connections += 1;
             let field = |k: &[u8]| -> Option<&[u8]> {
                 let p = memmem::find(msg, k)?;
                 let v = &msg[p + k.len()..];
@@ -548,6 +791,7 @@ impl Analyzer {
                 let m = st.minutes.entry(minute).or_default();
                 m.temp_files += 1;
                 m.temp_bytes += size;
+                self.last_temp = Some((xxh3_64(meta.pid), size));
             }
         } else if let Some(r) = msg.strip_prefix(b"checkpoint starting: ") {
             let e = r.iter().position(|&b| b == b'\n').unwrap_or(r.len());
@@ -596,9 +840,136 @@ impl Analyzer {
         }
     }
 
+    fn attach_duration(&mut self, meta: &Meta, us: u64, minute: u64) {
+        let Some(&(key, kind)) = self.last_stmt.get(&xxh3_64(meta.pid)) else {
+            return;
+        };
+        let st = &mut self.stats;
+        if let Some(g) = st.groups.get_mut(&key) {
+            g.us += us;
+            g.max_us = g.max_us.max(us);
+        }
+        st.queries.us += us;
+        st.by_kind[kind.idx()].us += us;
+        st.minutes.entry(minute).or_default().us += us;
+    }
+
+    fn temp_statement(&mut self, q: &[u8], size: u64) {
+        let h = normalize_query(q, &mut self.buf);
+        let t = self
+            .stats
+            .temp_queries
+            .entry(h)
+            .or_insert_with(|| TempQuery {
+                text: String::from_utf8_lossy(&self.buf).into_owned(),
+                sample: truncate(q, SAMPLE_MAX),
+                count: 0,
+                bytes: 0,
+            });
+        t.count += 1;
+        t.bytes += size;
+    }
+
+    /// Feed one PgBouncer log line (already split into time, level and message).
+    pub fn pgbouncer(&mut self, ts: &[u8], level: &[u8], msg: &[u8]) {
+        if self.opts.split_days {
+            self.route_day(ts);
+        }
+        let st = &mut self.stats;
+        if !ts.is_empty() {
+            if st.first_ts.is_empty() || ts < st.first_ts.as_bytes() {
+                st.first_ts = s(ts).to_owned();
+            }
+            if ts > st.last_ts.as_bytes() {
+                st.last_ts = s(ts).to_owned();
+            }
+        }
+        let p = &mut st.pgb;
+        p.lines += 1;
+        // "C-0x55d0: db/user@host:port <event>"
+        let (who, ev) = match memmem::find(msg, b": ") {
+            Some(i) if msg.starts_with(b"C-0x") || msg.starts_with(b"S-0x") => {
+                (&msg[i + 2..], &msg[i + 2..])
+            }
+            _ => (&msg[..0], msg),
+        };
+        let (db, user, host, ev) = match who.iter().position(|&b| b == b' ') {
+            Some(sp) if !who.is_empty() => {
+                let id = &who[..sp];
+                let slash = id.iter().position(|&b| b == b'/').unwrap_or(0);
+                let at = id.iter().rposition(|&b| b == b'@').unwrap_or(id.len());
+                let hp = if at < id.len() {
+                    &id[at + 1..]
+                } else {
+                    &id[..0]
+                };
+                let host = &hp[..hp.iter().rposition(|&b| b == b':').unwrap_or(hp.len())];
+                (
+                    &id[..slash],
+                    if slash < at {
+                        &id[slash + 1..at]
+                    } else {
+                        &id[..0]
+                    },
+                    host,
+                    &who[sp + 1..],
+                )
+            }
+            _ => (&msg[..0], &msg[..0], &msg[..0], ev),
+        };
+        if level == b"LOG" {
+            if ev.starts_with(b"login attempt:") {
+                p.logins += 1;
+                bump(&mut p.logins_by_db, db, 1);
+                bump(&mut p.logins_by_user, user, 1);
+                bump(&mut p.logins_by_host, host, 1);
+            } else if ev.starts_with(b"new connection to server") {
+                p.server_conns += 1;
+                bump(&mut p.server_conns_by_db, db, 1);
+            } else if let Some(r) = ev.strip_prefix(b"closing because: ") {
+                let end = memmem::find(r, b" (age=").unwrap_or(r.len());
+                if msg.starts_with(b"C-0x") {
+                    bump(&mut p.closes, &r[..end], 1);
+                    if let Some(a) = num_after(r, b"(age=") {
+                        p.session_s += a;
+                    }
+                } else {
+                    bump(&mut p.server_closes, &r[..end], 1);
+                }
+            } else if let Some(r) = msg.strip_prefix(b"stats: ") {
+                let minute = minute_key(ts).unwrap_or(0);
+                let rate = |k: &[u8]| -> u64 {
+                    // "<n> <key>" pairs: the number precedes the key.
+                    memmem::find(r, k)
+                        .and_then(|i| r[..i].rsplit(|&b| b == b' ').next().and_then(parse_u64))
+                        .map_or(0, |x| x.0)
+                };
+                let after = |k: &[u8]| num_after(r, k).unwrap_or(0);
+                let m = p.samples.entry(minute).or_default();
+                m.n += 1;
+                m.xacts += rate(b" xacts/s");
+                m.queries += rate(b" queries/s");
+                m.bytes_in += after(b"in ");
+                m.bytes_out += after(b"out ");
+                m.xact_us += after(b"xact ");
+                m.query_us += after(b"query ");
+                m.wait_us += after(b"wait ");
+            }
+        } else if matches!(level, b"WARNING" | b"ERROR" | b"FATAL") {
+            normalize_error(ev, &mut self.ebuf);
+            let k = String::from_utf8_lossy(&self.ebuf).into_owned();
+            p.errors.entry(k).or_insert((s(level).to_owned(), 0)).1 += 1;
+        }
+    }
+
     fn query(&mut self, meta: &Meta, us: u64, raw: &[u8], minute: u64) {
         let st = &mut self.stats;
-        let h = normalize_query(raw, &mut self.buf);
+        let norm_h = normalize_query(raw, &mut self.buf);
+        let h = if self.opts.group_by_qid && !meta.qid.is_empty() && meta.qid != b"0" {
+            xxh3_64(meta.qid) ^ 0x9e37_79b9_7f4a_7c15
+        } else {
+            norm_h
+        };
         let g = match st.groups.get_mut(&h) {
             Some(g) => g,
             None => {
@@ -622,6 +993,12 @@ impl Analyzer {
             g.sample = truncate(raw, SAMPLE_MAX);
         }
         let kind = g.kind;
+        if us == 0 && !meta.pid.is_empty() {
+            if self.last_stmt.len() > 100_000 {
+                self.last_stmt.clear();
+            }
+            self.last_stmt.insert(xxh3_64(meta.pid), (h, kind));
+        }
         st.queries.add(us);
         st.by_kind[kind.idx()].add(us);
         let ms = us / 1000;
@@ -637,7 +1014,8 @@ impl Analyzer {
         bump_cd(&mut st.by_user, meta.user, us);
         bump_cd(&mut st.by_app, meta.app, us);
         bump_cd(&mut st.by_client, meta.client, us);
-        if st.slowest.len() < self.top || us > self.slow_min {
+        let top = self.opts.top;
+        if st.slowest.len() < top || us > self.slow_min {
             let slow = Slow {
                 us,
                 ts: s(meta.ts).to_owned(),
@@ -645,7 +1023,7 @@ impl Analyzer {
                 user: s(meta.user).to_owned(),
                 query: truncate(raw, SAMPLE_MAX),
             };
-            if st.slowest.len() < self.top {
+            if st.slowest.len() < top {
                 st.slowest.push(slow);
             } else {
                 let (i, _) = st
@@ -656,7 +1034,7 @@ impl Analyzer {
                     .unwrap();
                 st.slowest[i] = slow;
             }
-            if st.slowest.len() >= self.top {
+            if st.slowest.len() >= top {
                 self.slow_min = st.slowest.iter().map(|x| x.us).min().unwrap_or(0);
             }
         }
@@ -694,6 +1072,7 @@ mod tests {
             db: b"d",
             app: b"a",
             client: b"c",
+            qid: b"",
         };
         a.record(&m, b"LOG", b"duration: 1.500 ms  statement: SELECT 1", None);
         a.record(
